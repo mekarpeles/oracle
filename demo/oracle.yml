@@ -1,0 +1,52 @@
+# demo/oracle.yml -- the Oracle's own canonical example.
+#
+# Deliberately NOT shaped like any real project's pipeline (no git, no PRs,
+# no docker) -- a toy "publish a document" flow, purely file-based, so it
+# proves the ENGINE and the underlying translation approach generalize,
+# rather than just re-testing the one shape the Oracle happened to be
+# built for. Exercises: run:, prompt:, applies_when, pending_when, and
+# multi-state chaining.
+
+version: 1
+
+context:
+  - WORKSPACE   # a scratch directory for this run
+
+states:
+  # mechanical -- the agent never sees this
+  - id: workspace
+    check: '[ -d "$WORKSPACE" ]'
+    run: mkdir -p "$WORKSPACE"
+    prompt: |
+      Could not create $WORKSPACE. Investigate before doing anything else.
+
+  # judgment
+  - id: content-written
+    check: '[ -s "$WORKSPACE/content.txt" ]'
+    prompt: |
+      Write the document body to $WORKSPACE/content.txt.
+
+  # applies_when -- only relevant if a translation was actually requested
+  - id: translated
+    applies_when: '[ -f "$WORKSPACE/needs-translation" ]'
+    check: '[ -s "$WORKSPACE/content.es.txt" ]'
+    prompt: |
+      Translate $WORKSPACE/content.txt into Spanish and save as
+      $WORKSPACE/content.es.txt.
+
+  # pending_when -- a human is the one who writes approval.txt; while it says
+  # PENDING this state should idle silently (wait), not nag.
+  - id: approved
+    check: 'grep -q "^APPROVED$" "$WORKSPACE/approval.txt" 2>/dev/null'
+    pending_when: 'grep -q "^PENDING$" "$WORKSPACE/approval.txt" 2>/dev/null'
+    prompt: |
+      $WORKSPACE/content.txt is ready for review. Write APPROVED or REJECTED
+      to $WORKSPACE/approval.txt yourself if you are the reviewer, or wait
+      for one to be provided.
+
+  # mechanical again -- publishing itself needs no judgment once approved
+  - id: published
+    check: '[ -f "$WORKSPACE/published.flag" ]'
+    run: cp "$WORKSPACE/content.txt" "$WORKSPACE/published.flag"
+    prompt: |
+      Could not publish. Investigate before doing anything else.
