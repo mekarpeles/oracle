@@ -28,17 +28,17 @@ ATTEMPT_CAP = 30
 ATTEMPT_FILE = ".oracle-attempts.json"
 
 
-def _load_and_check_context(yaml_path):
+def _evaluate(yaml_path: str) -> dict:
     with open(yaml_path) as f:
         doc = yaml.safe_load(f)
     for var in doc.get("context", []):
         if var not in os.environ:
             print(f"oracle: missing required env var {var}", file=sys.stderr)
             sys.exit(1)
-    return doc
+    return oracle_engine.evaluate(doc["states"], os.environ.copy(), cwd=os.getcwd())
 
 
-def _attempt_count(state_id):
+def _attempt_count(state_id: str) -> int:
     try:
         with open(ATTEMPT_FILE) as f:
             data = json.load(f)
@@ -48,6 +48,52 @@ def _attempt_count(state_id):
     with open(ATTEMPT_FILE, "w") as f:
         json.dump({state_id: count}, f)  # any position change clears prior states
     return count
+
+
+def _next(yaml_path: str, text_only: bool):
+    result = _evaluate(yaml_path)
+    verdict = result["verdict"]
+
+    if text_only:
+        print(result.get("prompt") or result.get("reason", "") if verdict in ("advance", "error") else "")
+        return
+
+    if verdict == "done":
+        print("DONE -- every state satisfied.")
+    elif verdict == "wait":
+        print(f"WAIT at `{result['state']}` -- parked, no prompt.")
+    elif verdict == "advance":
+        print(f"POSITION: {result['state']}")
+        print(f"---\n{result['prompt']}")
+    elif verdict == "error":
+        print(f"ERROR at `{result['state']}`: {result['reason']}")
+        for key in ("check_stdout", "check_stderr"):
+            if result.get(key):
+                print(f"{key}:\n{result[key]}")
+        sys.exit(1)
+
+
+def _hook():
+    sys.stdin.read()  # Claude Code writes the Stop event JSON here; unused, just drained
+    result = _evaluate("oracle.yml")
+    verdict = result["verdict"]
+
+    if verdict in ("done", "wait", "error"):
+        if verdict == "error":
+            print(f"oracle: ERROR at `{result['state']}`: {result['reason']}", file=sys.stderr)
+        sys.exit(0)
+
+    count = _attempt_count(result["state"])
+    if count > ATTEMPT_CAP:
+        print(
+            f"oracle: `{result['state']}` blocked {count} times in a row -- "
+            f"capping and allowing stop. This needs a human, not another attempt.",
+            file=sys.stderr,
+        )
+        sys.exit(0)
+
+    print(result["prompt"], file=sys.stderr)
+    sys.exit(2)  # verified: forces Claude Code to continue with stderr as the instruction
 
 
 def main():
@@ -60,58 +106,9 @@ def main():
     args = ap.parse_args()
 
     if args.cmd == "next":
-        doc = _load_and_check_context(args.yaml)
-        result = oracle_engine.evaluate(doc["states"], os.environ.copy(), cwd=os.getcwd())
-        verdict = result["verdict"]
-
-        if args.text:
-            if verdict in ("done", "wait"):
-                print("")
-            else:
-                print(result.get("prompt") or result.get("reason", ""))
-            return
-
-        if verdict == "done":
-            print("DONE -- every state satisfied.")
-        elif verdict == "wait":
-            print(f"WAIT at `{result['state']}` -- parked, no prompt.")
-        elif verdict == "advance":
-            print(f"POSITION: {result['state']}")
-            print(f"---\n{result['prompt']}")
-        elif verdict == "error":
-            print(f"ERROR at `{result['state']}`: {result['reason']}")
-            if result.get("check_stdout"):
-                print(f"check stdout:\n{result['check_stdout']}")
-            if result.get("check_stderr"):
-                print(f"check stderr:\n{result['check_stderr']}")
-            sys.exit(1)
-
+        _next(args.yaml, args.text)
     elif args.cmd == "hook":
-        try:
-            json.loads(sys.stdin.read() or "{}")
-        except json.JSONDecodeError:
-            pass
-
-        doc = _load_and_check_context("oracle.yml")
-        result = oracle_engine.evaluate(doc["states"], os.environ.copy(), cwd=os.getcwd())
-        verdict = result["verdict"]
-
-        if verdict in ("done", "wait", "error"):
-            if verdict == "error":
-                print(f"oracle: ERROR at `{result['state']}`: {result['reason']}", file=sys.stderr)
-            sys.exit(0)
-
-        count = _attempt_count(result["state"])
-        if count > ATTEMPT_CAP:
-            print(
-                f"oracle: `{result['state']}` blocked {count} times in a row -- "
-                f"capping and allowing stop. This needs a human, not another attempt.",
-                file=sys.stderr,
-            )
-            sys.exit(0)
-
-        print(result["prompt"], file=sys.stderr)
-        sys.exit(2)
+        _hook()
 
 
 if __name__ == "__main__":

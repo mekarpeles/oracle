@@ -4,6 +4,23 @@ A small, domain-agnostic state-machine engine for driving agentic work one
 step at a time, instead of handing an agent an entire pipeline's worth of
 instructions up front.
 
+## What this is a pattern for
+
+"Oracle" names a design pattern for a specific class of agent, not just this
+one package. That class: agents with a **lifecycle** rather than a single
+conversation -- work that may span restarts, need to be resumed hours or
+days later without losing context, and isn't necessarily finishable in one
+sitting because it genuinely requires input or oversight from a human or
+another coordinator along the way.
+
+An **Oracle agent** is one wired to consult an oracle at exactly the moment
+it would otherwise go idle: on every `Stop`, instead of the agent deciding
+for itself whether it's done, blocked, or what's next, it asks a small,
+external, derived-from-the-real-world source of truth. This package is one
+concrete implementation of that pattern for Claude Code -- the pattern
+itself (persist state as facts, consult it at the idle boundary, never let
+the agent be the sole judge of its own progress) is the reusable part.
+
 ## The idea
 
 State is never stored. Every consultation re-derives the current position
@@ -44,18 +61,32 @@ oracle next --yaml oracle.yml [--text]   # evaluate once, print the result
 oracle hook                              # same, as a Claude Code Stop hook
 ```
 
-Wire the `hook` subcommand into a per-agent `.claude/settings.local.json`
-(never a shared repo's own `.claude/settings.json` -- that would affect any
-human running Claude Code there too):
+Wire the `hook` subcommand via **one canonical settings file**, checked into
+your project and opted into explicitly at launch with `claude --settings`
+-- not a per-directory `.claude/settings.local.json`. That matters: a
+directory-based settings file applies to *any* `claude` started there,
+agent or human, by design or by accident. An explicit `--settings` flag is
+opt-in per invocation instead, and the same one file works for every agent:
 
 ```json
 {
   "hooks": {
     "Stop": [
-      { "hooks": [ { "type": "command", "command": "cd /path/to/your/project && oracle hook" } ] }
+      { "hooks": [ { "type": "command", "command": "cd \"$YOUR_PROJECT_DIR\" && oracle hook" } ] }
     ]
   }
 }
+```
+
+Keep the file itself machine-independent -- reference only environment
+variables, never a hardcoded path. Per-agent identity (whatever your
+`oracle.yml`'s `context:` requires) is carried entirely by the environment
+of whatever process launches `claude`; the hook subprocess inherits it
+(verified directly against a real session, not assumed):
+
+```bash
+YOUR_PROJECT_DIR=/path/to/your/project ISSUE=42 \
+  claude --settings /path/to/your/project/oracle.settings.json "$(oracle next --text)"
 ```
 
 Exit code 2 with the prompt on stderr forces Claude Code to continue
