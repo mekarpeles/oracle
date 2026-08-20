@@ -11,8 +11,57 @@ about any specific domain.
 import string
 import subprocess
 
+DEFAULT_TIMEOUT = 120  # seconds. A round, reasonable-sounding ceiling for a
+# check/run command -- not derived from any measurement or requirement.
+# Override per-call if a specific check genuinely needs longer.
 
-def sh(cmd: str, env: dict, cwd: str = None, timeout: int = 120) -> subprocess.CompletedProcess:
+
+def evaluate(states: list[dict], env: dict, cwd: str = None) -> dict:
+    """Walk states in order. The first one whose check fails (after trying
+    `run:` once, if present) is the current position. Returns one of:
+
+      {"verdict": "done"}
+      {"verdict": "wait", "state": id}
+      {"verdict": "advance", "state": id, "prompt": text}
+      {"verdict": "error", "state": id, "reason": text, ...}
+    """
+    for state in states:
+        applies = state.get("applies_when")
+        if applies is not None and _sh(applies, env, cwd=cwd).returncode != 0:
+            continue  # this state doesn't apply right now, skip it
+
+        result = _sh(state["check"], env, cwd=cwd)
+        if result.returncode == 0:
+            continue  # satisfied, move to the next state
+
+        run_result = None
+        if "run" in state:
+            run_result = _sh(state["run"], env, cwd=cwd)
+            result = _sh(state["check"], env, cwd=cwd)
+            if result.returncode == 0:
+                continue  # run: fixed it
+            if "prompt" not in state:
+                return _stuck(state["id"], "`run:` did not satisfy the check, and no `prompt:` is defined.",
+                               run_result, result)
+
+        pending_when = state.get("pending_when")
+        if pending_when and _sh(pending_when, env, cwd=cwd).returncode == 0:
+            return {"verdict": "wait", "state": state["id"]}
+
+        if "prompt" not in state:
+            return _stuck(state["id"], "check failed, no `run:` or `prompt:` defined for it.", None, result)
+
+        prompt = string.Template(state["prompt"]).safe_substitute(env)
+        if state.get("include_output"):
+            for label, r in _diagnostics(run_result, result):
+                if r.stdout or r.stderr:
+                    prompt += f"\n\n--- `{label}:` output ---\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        return {"verdict": "advance", "state": state["id"], "prompt": prompt}
+
+    return {"verdict": "done"}
+
+
+def _sh(cmd: str, env: dict, cwd: str = None, timeout: int = DEFAULT_TIMEOUT) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["bash", "-c", cmd], env=env, cwd=cwd, timeout=timeout,
         capture_output=True, text=True,
@@ -38,48 +87,3 @@ def _stuck(state_id: str, reason: str, run_result, result) -> dict:
     for label, r in _diagnostics(run_result, result):
         out[f"{label}_stdout"], out[f"{label}_stderr"] = r.stdout, r.stderr
     return out
-
-
-def evaluate(states: list[dict], env: dict, cwd: str = None) -> dict:
-    """Walk states in order. The first one whose check fails (after trying
-    `run:` once, if present) is the current position. Returns one of:
-
-      {"verdict": "done"}
-      {"verdict": "wait", "state": id}
-      {"verdict": "advance", "state": id, "prompt": text}
-      {"verdict": "error", "state": id, "reason": text, ...}
-    """
-    for state in states:
-        applies = state.get("applies_when")
-        if applies is not None and sh(applies, env, cwd=cwd).returncode != 0:
-            continue  # this state doesn't apply right now, skip it
-
-        result = sh(state["check"], env, cwd=cwd)
-        if result.returncode == 0:
-            continue  # satisfied, move to the next state
-
-        run_result = None
-        if "run" in state:
-            run_result = sh(state["run"], env, cwd=cwd)
-            result = sh(state["check"], env, cwd=cwd)
-            if result.returncode == 0:
-                continue  # run: fixed it
-            if "prompt" not in state:
-                return _stuck(state["id"], "`run:` did not satisfy the check, and no `prompt:` is defined.",
-                               run_result, result)
-
-        pending_when = state.get("pending_when")
-        if pending_when and sh(pending_when, env, cwd=cwd).returncode == 0:
-            return {"verdict": "wait", "state": state["id"]}
-
-        if "prompt" not in state:
-            return _stuck(state["id"], "check failed, no `run:` or `prompt:` defined for it.", None, result)
-
-        prompt = string.Template(state["prompt"]).safe_substitute(env)
-        if state.get("include_output"):
-            for label, r in _diagnostics(run_result, result):
-                if r.stdout or r.stderr:
-                    prompt += f"\n\n--- `{label}:` output ---\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
-        return {"verdict": "advance", "state": state["id"], "prompt": prompt}
-
-    return {"verdict": "done"}

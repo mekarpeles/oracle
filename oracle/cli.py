@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
-"""Oracle CLI.
+"""Oracle CLI. Start reading at main() -- everything below it is detail.
 
-`next`  -- evaluate oracle.yml once, print the result (human-readable, or
-           `--text` for just the raw prompt -- suitable as an initial prompt).
-`hook`  -- same evaluation, wired for Claude Code's `Stop` hook: exit 2 with
-           the prompt on stderr forces the agent to continue instead of
-           stopping (verified empirically against a real Claude Code
-           session -- not assumed from documentation).
+Two commands:
+  next  -- evaluate oracle.yml once and print the result. Human-readable by
+           default; --text prints just the raw prompt, suitable to hand to
+           an agent as its initial message.
+  hook  -- same evaluation, wired for Claude Code's Stop hook. Exit 2 with
+           the prompt on stderr forces Claude Code to continue instead of
+           stopping (verified against a real session, not assumed from
+           documentation); exit 0 lets it stop.
 
 State is never stored between runs -- every invocation re-derives the
-position fresh via oracle.evaluate(). The only thing persisted across
-invocations is a per-state attempt counter, used solely to cap runaway
+position fresh via oracle.evaluate(). The one thing that IS persisted
+across invocations is a per-state attempt count, used only to cap runaway
 loops (not `stop_hook_active`, which is true for the rest of a whole
-forced-continuation turn rather than per-consultation, so it can't
-distinguish "blocked once" from "blocked 30 times in a row").
+forced-continuation turn rather than per-consultation, so it can't tell
+"blocked once" from "blocked 30 times in a row").
 
-Each mode is split into a pure decision (given a result, what should be
-said and what exit code follows -- no I/O, no sys.exit, easy to unit test)
-and a thin shell that performs it. `_load_context` raising SystemExit is
-the one exception -- kept in one place rather than threaded as a return
-value, since both modes agree a missing context var is fatal either way.
+next_output() and hook_decision() are pure: given a result, what should be
+said and what exit code follows. No I/O, no sys.exit -- easy to unit test,
+which is the whole reason they're split out from next_command()/hook_command().
 """
 import argparse
 import json
@@ -34,39 +34,60 @@ ATTEMPT_CAP = 30
 ATTEMPT_FILE = ".oracle-attempts.json"
 
 
-def _check_context(required: list[str]):
-    for var in required:
-        if var not in os.environ:
-            print(f"oracle: missing required env var {var}", file=sys.stderr)
-            sys.exit(1)
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.cmd == "next":
+        next_command(args.yaml, args.text)
+    elif args.cmd == "hook":
+        hook_command()
 
 
-def _evaluate(yaml_path: str) -> dict:
-    with open(yaml_path) as f:
-        doc = yaml.safe_load(f)
-    _check_context(doc.get("context", []))
-    return oracle_engine.evaluate(doc["states"], os.environ.copy(), cwd=os.getcwd())
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="oracle",
+        description="Evaluate an oracle.yml state graph and say what should happen next.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    next_cmd = sub.add_parser(
+        "next",
+        help="Evaluate once and print the result -- for a human, or to generate an initial prompt.",
+    )
+    next_cmd.add_argument("--yaml", default="oracle.yml", help="path to the state graph (default: oracle.yml)")
+    next_cmd.add_argument("--text", action="store_true", help="print only the raw prompt text, nothing else")
+
+    sub.add_parser(
+        "hook",
+        help="Evaluate once as a Claude Code Stop hook: exit 2 to force continuation, exit 0 to allow stopping.",
+    )
+    return parser
 
 
-def _attempt_count(state_id: str) -> int:
-    try:
-        with open(ATTEMPT_FILE) as f:
-            data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        data = {}
-    count = data.get(state_id, 0) + 1
-    with open(ATTEMPT_FILE, "w") as f:
-        json.dump({state_id: count}, f)  # any position change clears prior states
-    return count
+def next_command(yaml_path: str, text_only: bool):
+    result = load_and_evaluate(yaml_path)
+    message, code = next_output(result, text_only)
+    print(message)
+    if code:
+        sys.exit(code)
 
 
-def _next_output(result: dict, text_only: bool) -> tuple[str, int]:
-    """Pure: given a verdict, what to print and what exit code follows."""
+def hook_command():
+    sys.stdin.read()  # Claude Code writes the Stop event JSON here; unused, just drained
+    result = load_and_evaluate("oracle.yml")
+    message, code = hook_decision(result)
+    if message:
+        print(message, file=sys.stderr)
+    sys.exit(code)  # verified: exit 2 forces Claude Code to continue with stderr as the instruction
+
+
+def next_output(result: dict, text_only: bool) -> tuple[str, int]:
     verdict = result["verdict"]
 
     if text_only:
         if verdict in ("advance", "error"):
-            return result.get("prompt") or result.get("reason", ""), 0
+            return result.get("prompt") or result.get("reason", ""), (1 if verdict == "error" else 0)
         return "", 0
 
     if verdict == "done":
@@ -77,15 +98,16 @@ def _next_output(result: dict, text_only: bool) -> tuple[str, int]:
         return f"POSITION: {result['state']}\n---\n{result['prompt']}", 0
 
     lines = [f"ERROR at `{result['state']}`: {result['reason']}"]
-    for key in ("check_stdout", "check_stderr"):
+    for key in ("run_stdout", "run_stderr", "check_stdout", "check_stderr"):
         if result.get(key):
             lines.append(f"{key}:\n{result[key]}")
     return "\n".join(lines), 1
 
 
-def _hook_decision(result: dict, attempt_count_fn=_attempt_count) -> tuple[str | None, int]:
-    """Pure except for attempt_count_fn, injected so this is testable without
-    touching the real attempts file. Returns (stderr message or None, exit code)."""
+def hook_decision(result: dict, attempt_count_fn=None) -> tuple[str | None, int]:
+    """attempt_count_fn is injected so this is testable without touching the
+    real attempts file -- defaults to the real one."""
+    attempt_count_fn = attempt_count_fn or attempt_count
     verdict = result["verdict"]
 
     if verdict == "error":
@@ -102,36 +124,30 @@ def _hook_decision(result: dict, attempt_count_fn=_attempt_count) -> tuple[str |
     return result["prompt"], 2
 
 
-def _next(yaml_path: str, text_only: bool):
-    result = _evaluate(yaml_path)
-    message, code = _next_output(result, text_only)
-    print(message)
-    if code:
-        sys.exit(code)
+def load_and_evaluate(yaml_path: str) -> dict:
+    with open(yaml_path) as f:
+        doc = yaml.safe_load(f)
+    check_context(doc.get("context", []))
+    return oracle_engine.evaluate(doc["states"], os.environ.copy(), cwd=os.getcwd())
 
 
-def _hook():
-    sys.stdin.read()  # Claude Code writes the Stop event JSON here; unused, just drained
-    result = _evaluate("oracle.yml")
-    message, code = _hook_decision(result)
-    if message:
-        print(message, file=sys.stderr)
-    sys.exit(code)  # verified: exit 2 forces Claude Code to continue with stderr as the instruction
+def check_context(required: list[str]):
+    for var in required:
+        if var not in os.environ:
+            print(f"oracle: missing required env var {var}", file=sys.stderr)
+            sys.exit(1)
 
 
-def main():
-    ap = argparse.ArgumentParser(prog="oracle")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    next_cmd = sub.add_parser("next")
-    next_cmd.add_argument("--yaml", default="oracle.yml")
-    next_cmd.add_argument("--text", action="store_true", help="print only the raw prompt text")
-    sub.add_parser("hook")
-    args = ap.parse_args()
-
-    if args.cmd == "next":
-        _next(args.yaml, args.text)
-    elif args.cmd == "hook":
-        _hook()
+def attempt_count(state_id: str) -> int:
+    try:
+        with open(ATTEMPT_FILE) as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        data = {}
+    data[state_id] = data.get(state_id, 0) + 1  # every OTHER state's count is kept, not just this one
+    with open(ATTEMPT_FILE, "w") as f:
+        json.dump(data, f)
+    return data[state_id]
 
 
 if __name__ == "__main__":
