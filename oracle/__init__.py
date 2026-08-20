@@ -19,12 +19,24 @@ def sh(cmd: str, env: dict, cwd: str = None, timeout: int = 120) -> subprocess.C
     )
 
 
-def _stuck(state_id: str, reason: str, *attempts: tuple[str, subprocess.CompletedProcess]) -> dict:
+def _diagnostics(run_result, result):
+    """(label, result) pairs for whichever attempts were actually made, in
+    order -- the same two values flow through evaluate() either way, so
+    both _stuck() and the include_output prompt-builder read them the same
+    way instead of each inventing their own shape for it."""
+    pairs = []
+    if run_result is not None:
+        pairs.append(("run", run_result))
+    pairs.append(("check", result))
+    return pairs
+
+
+def _stuck(state_id: str, reason: str, run_result, result) -> dict:
     """An unrecoverable state: check (and maybe run) failed, no prompt to
-    hand an agent. `attempts` is (label, result) pairs, in the order tried."""
+    hand an agent."""
     out = {"verdict": "error", "state": state_id, "reason": reason}
-    for label, result in attempts:
-        out[f"{label}_stdout"], out[f"{label}_stderr"] = result.stdout, result.stderr
+    for label, r in _diagnostics(run_result, result):
+        out[f"{label}_stdout"], out[f"{label}_stderr"] = r.stdout, r.stderr
     return out
 
 
@@ -54,19 +66,19 @@ def evaluate(states: list[dict], env: dict, cwd: str = None) -> dict:
                 continue  # run: fixed it
             if "prompt" not in state:
                 return _stuck(state["id"], "`run:` did not satisfy the check, and no `prompt:` is defined.",
-                               ("run", run_result), ("check", result))
+                               run_result, result)
 
         pending_when = state.get("pending_when")
         if pending_when and sh(pending_when, env, cwd=cwd).returncode == 0:
             return {"verdict": "wait", "state": state["id"]}
 
         if "prompt" not in state:
-            return _stuck(state["id"], "check failed, no `run:` or `prompt:` defined for it.", ("check", result))
+            return _stuck(state["id"], "check failed, no `run:` or `prompt:` defined for it.", None, result)
 
         prompt = string.Template(state["prompt"]).safe_substitute(env)
         if state.get("include_output"):
-            for label, r in (("run", run_result), ("check", result)):
-                if r is not None and (r.stdout or r.stderr):
+            for label, r in _diagnostics(run_result, result):
+                if r.stdout or r.stderr:
                     prompt += f"\n\n--- `{label}:` output ---\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
         return {"verdict": "advance", "state": state["id"], "prompt": prompt}
 
