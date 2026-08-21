@@ -98,10 +98,25 @@ def next_output(result: dict, text_only: bool) -> tuple[str, int]:
         return f"POSITION: {result['state']}\n---\n{result['prompt']}", 0
 
     lines = [f"ERROR at `{result['state']}`: {result['reason']}"]
-    for key in ("run_stdout", "run_stderr", "check_stdout", "check_stderr"):
+    for key in diagnostic_keys(result):
         if result.get(key):
             lines.append(f"{key}:\n{result[key]}")
     return "\n".join(lines), 1
+
+
+def diagnostic_keys(result: dict) -> list[str]:
+    """Every *_stdout/*_stderr the engine attached: run: before check: (the
+    order they were attempted), then any other label alphabetically.
+
+    Derived from the result rather than hardcoded so that a diagnostic the
+    engine bothered to collect can never again be silently dropped here --
+    that exact bug (run: output populated but never shown) already shipped
+    once, and a hardcoded list would have reintroduced it the moment the
+    engine started reporting applies_when:/pending_when: timeouts."""
+    preferred = ["run_stdout", "run_stderr", "check_stdout", "check_stderr"]
+    rest = sorted(k for k in result
+                  if k.endswith(("_stdout", "_stderr")) and k not in preferred)
+    return [k for k in preferred if k in result] + rest
 
 
 def hook_decision(result: dict, attempt_count_fn=None) -> tuple[str | None, int]:

@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import unittest
 
-from oracle.cli import attempt_count, hook_decision, next_output
+from oracle.cli import attempt_count, diagnostic_keys, hook_decision, next_output
 
 
 class TestNextOutput(unittest.TestCase):
@@ -38,6 +38,25 @@ class TestNextOutput(unittest.TestCase):
         for expected in ("run out", "run err", "check out", "check err"):
             self.assertIn(expected, msg)
         self.assertEqual(code, 1)
+
+    def test_error_shows_a_diagnostic_label_the_printer_never_heard_of(self):
+        """The bug this guards: a hardcoded key list silently dropped output
+        the engine had already collected. Any *_stdout/*_stderr must render,
+        including labels added to the engine after this printer was written."""
+        result = {"verdict": "error", "state": "x", "reason": "hung",
+                  "applies_when_stdout": "applies out", "pending_when_stderr": "pending err"}
+        msg, code = next_output(result, text_only=False)
+        self.assertIn("applies out", msg)
+        self.assertIn("pending err", msg)
+        self.assertEqual(code, 1)
+
+    def test_diagnostics_keep_run_before_check_and_ignore_unrelated_keys(self):
+        result = {"verdict": "error", "state": "x", "reason": "r", "prompt": "not a diagnostic",
+                  "check_stdout": "c", "run_stdout": "r out", "applies_when_stdout": "a"}
+        self.assertEqual(
+            diagnostic_keys(result),
+            ["run_stdout", "check_stdout", "applies_when_stdout"],
+        )
 
     def test_text_only_advance_is_just_the_prompt(self):
         result = {"verdict": "advance", "state": "x", "prompt": "do the thing"}
