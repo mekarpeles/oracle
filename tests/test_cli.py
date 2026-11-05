@@ -2,11 +2,16 @@
 separated from I/O (reading stdin, writing the attempts file, sys.exit).
 No mocking of any of that required.
 """
+import io
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from unittest import mock
 
+from oracle import cli
 from oracle.cli import attempt_count, diagnostic_keys, hook_decision, next_output
 
 
@@ -131,6 +136,91 @@ class TestAttemptCount(unittest.TestCase):
         from oracle.cli import ATTEMPT_CAP
         counts = [attempt_count(s) for s in (["A", "B"] * (ATTEMPT_CAP + 1))]
         self.assertGreater(max(counts), ATTEMPT_CAP)
+
+
+class TestHookCommandFailsOpen(unittest.TestCase):
+    """The Stop hook runs on EVERY stop of EVERY session, so the one thing it
+    must never do is wedge a session. These feed it each failure mode and watch
+    it actually exit 0 -- not just assert the happy path. The ONLY route to
+    exit 2 is a cleanly-evaluated unmet actionable item (the last test)."""
+
+    def _run_hook(self) -> tuple[int, str]:
+        """Invoke hook_command, returning (exit_code, stderr). stdin is drained
+        by the hook, so give it something non-blocking."""
+        err = io.StringIO()
+        with mock.patch.object(cli.sys, "stdin", io.StringIO("{}")), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                cli.hook_command()
+        code = cm.exception.code or 0
+        return code, err.getvalue()
+
+    def test_non_oracle_session_allows_stop(self):
+        # (a) whoami resolves, but not an ada/lead -> inert, exit 0.
+        with mock.patch.object(cli, "_hook_role", return_value="claude"):
+            code, err = self._run_hook()
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")  # silent on allow-stop
+
+    def test_missing_whoami_or_gh_allows_stop(self):
+        # (d) `agents whoami` absent / errors -> role None -> exit 0.
+        with mock.patch.object(cli, "_hook_role", return_value=None):
+            code, _ = self._run_hook()
+        self.assertEqual(code, 0)
+
+    def test_no_spec_for_repo_allows_stop(self):
+        # (b) an oracle agent, but the repo has no <role>.yml -> exit 0.
+        with mock.patch.object(cli, "_hook_role", return_value="ada"), \
+             mock.patch.object(cli, "_hook_spec_path", return_value=None):
+            code, _ = self._run_hook()
+        self.assertEqual(code, 0)
+
+    def test_malformed_spec_allows_stop(self):
+        # (c) the spec resolves but blows up on evaluation -> exit 0, no crash.
+        with mock.patch.object(cli, "_hook_role", return_value="ada"), \
+             mock.patch.object(cli, "_hook_spec_path", return_value="/tmp/ada.yml"), \
+             mock.patch.object(cli, "_evaluate_spec", side_effect=ValueError("bad yaml")):
+            code, _ = self._run_hook()
+        self.assertEqual(code, 0)
+
+    def test_real_unmet_actionable_item_blocks_with_the_prompt(self):
+        # positive: a clean advance verdict -> exit 2, stderr IS the prompt.
+        advance = {"verdict": "advance", "state": "tree-clean", "prompt": "commit your work"}
+        with mock.patch.object(cli, "_hook_role", return_value="ada"), \
+             mock.patch.object(cli, "_hook_spec_path", return_value="/tmp/ada.yml"), \
+             mock.patch.object(cli, "_evaluate_spec", return_value=advance):
+            code, err = self._run_hook()
+        self.assertEqual(code, 2)
+        self.assertIn("commit your work", err)
+
+
+class TestHookSpecResolution(unittest.TestCase):
+    """Exercise the REAL _hook_spec_path (no mocks) so its own fail-open paths
+    are covered, not just the orchestration above."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self._old = os.getcwd()
+        os.chdir(self.dir)
+
+    def tearDown(self):
+        os.chdir(self._old)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_not_a_git_repo_returns_none(self):
+        self.assertIsNone(cli._hook_spec_path("ada"))
+
+    def test_git_repo_without_spec_returns_none(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True)
+        self.assertIsNone(cli._hook_spec_path("ada"))
+
+    def test_git_repo_with_spec_returns_path(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True)
+        spec_dir = os.path.join(self.dir, ".claude", "oracle")
+        os.makedirs(spec_dir)
+        spec = os.path.join(spec_dir, "ada.yml")
+        with open(spec, "w") as f:
+            f.write("states: []\n")
+        self.assertEqual(os.path.realpath(cli._hook_spec_path("ada")), os.path.realpath(spec))
 
 
 if __name__ == "__main__":

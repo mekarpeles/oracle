@@ -5,10 +5,13 @@ Two commands:
   next  -- evaluate oracle.yml once and print the result. Human-readable by
            default; --text prints just the raw prompt, suitable to hand to
            an agent as its initial message.
-  hook  -- same evaluation, wired for Claude Code's Stop hook. Exit 2 with
-           the prompt on stderr forces Claude Code to continue instead of
-           stopping (verified against a real session, not assumed from
-           documentation); exit 0 lets it stop.
+  hook  -- Claude Code Stop hook. Self-gates by agent role (`agents whoami`),
+           resolves this repo's <root>/.claude/oracle/<role>.yml, and evaluates
+           it. Exit 2 with the prompt on stderr forces Claude Code to continue
+           instead of stopping (verified against a real session, not assumed
+           from documentation); exit 0 lets it stop. Fails OPEN on any error
+           (not an oracle agent, no spec, bad yml, missing gh/git) -> exit 0, so
+           it is safe to wire ambiently across every session. See hook_command.
 
 State is never stored between runs -- every invocation re-derives the
 position fresh via oracle.evaluate(). The one thing that IS persisted
@@ -22,9 +25,12 @@ said and what exit code follows. No I/O, no sys.exit -- easy to unit test,
 which is the whole reason they're split out from next_command()/hook_command().
 """
 import argparse
+import hashlib
 import json
 import os
+import subprocess
 import sys
+import tempfile
 
 import yaml
 
@@ -60,7 +66,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser(
         "hook",
-        help="Evaluate once as a Claude Code Stop hook: exit 2 to force continuation, exit 0 to allow stopping.",
+        help="Claude Code Stop hook: role-gate via `agents whoami`, evaluate <root>/.claude/oracle/<role>.yml, "
+        "exit 2 to force continuation / exit 0 to allow stopping. Fails open on any error.",
     )
     return parser
 
@@ -74,12 +81,115 @@ def next_command(yaml_path: str, text_only: bool):
 
 
 def hook_command():
-    sys.stdin.read()  # Claude Code writes the Stop event JSON here; unused, just drained
-    result = load_and_evaluate("oracle.yml")
-    message, code = hook_decision(result)
-    if message:
-        print(message, file=sys.stderr)
-    sys.exit(code)  # verified: exit 2 forces Claude Code to continue with stderr as the instruction
+    """Claude Code Stop hook. Safe to run on ANY session, because it self-gates.
+
+    Contract (owned by the oracle-mode design; see README):
+      1. ROLE-GATE  -- `agents whoami` .type; not ada/lead, or whoami
+         absent/errors -> exit 0 (an ambient user-settings wire is inert off
+         an oracle agent).
+      2. SPEC RESOLVE -- git repo root -> <root>/.claude/oracle/<role>.yml;
+         not a git repo, or no spec for this role -> exit 0.
+      3. EVALUATE   -- walk the checklist; terminal (all met, or a blocked-
+         escape) -> exit 0. Else the first unmet actionable item -> exit 2 with
+         its instruction on stderr (Claude Code's continuation prompt).
+      4. FAIL OPEN  -- any exception / failed check / malformed yml / missing
+         dep (gh, git, whoami, network) -> exit 0. The ONLY route to exit 2 is a
+         cleanly-evaluated unmet actionable item. Never crash, never block on
+         error.
+      5. EXIT       -- 0 allows the stop and is SILENT; 2 blocks it and its
+         stderr becomes the next prompt (surface only the first unmet item).
+      6. READ-ONLY  -- no writes/pushes/labels; the only persisted byte is a
+         runaway-loop counter in the temp dir, never in the repo.
+    """
+    try:
+        _drain_stdin()
+        role = _hook_role()
+        if role not in ("ada", "lead"):
+            sys.exit(0)  # not an oracle agent -> the ambient wire is inert here
+        spec = _hook_spec_path(role)
+        if spec is None:
+            sys.exit(0)  # not a git repo, or no spec for this role
+        result = _evaluate_spec(spec)
+        message, code = hook_decision(result, attempt_count_fn=_hook_attempt_counter(spec))
+        if code == 2 and message:
+            print(message, file=sys.stderr)  # becomes Claude Code's continuation prompt
+            sys.exit(2)
+        sys.exit(0)  # allow the stop, silently (keep a clean stop clean)
+    except SystemExit:
+        raise  # our own deliberate 0/2
+    except BaseException:
+        sys.exit(0)  # fail open: a hook that can wedge a session is worse than one that under-enforces
+
+
+def _drain_stdin():
+    try:
+        sys.stdin.read()  # Claude Code writes the Stop event JSON here; unused, just drained
+    except Exception:
+        pass
+
+
+def _hook_role() -> str | None:
+    """This session's agent type via `agents whoami --json`, or None if the tool
+    is absent/errors or the session is unbound (both => fail open to allow-stop)."""
+    try:
+        out = subprocess.run(
+            ["agents", "whoami", "--json"], capture_output=True, text=True, timeout=30, check=True
+        ).stdout
+        return (json.loads(out).get("type") or "").strip().lower() or None
+    except Exception:
+        return None
+
+
+def _hook_spec_path(role: str) -> str | None:
+    """<git-root>/.claude/oracle/<role>.yml, or None if not in a git repo or the
+    spec is absent. (Known seam: a lead launched off-repo has no git root, so its
+    oracle never fires -- resolve-by-config is a later refinement, documented in
+    the oracle-mode PR; here it simply fails open rather than crashing.)"""
+    try:
+        root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10, check=True
+        ).stdout.strip()
+    except Exception:
+        return None
+    path = os.path.join(root, ".claude", "oracle", f"{role}.yml")
+    return path if os.path.isfile(path) else None
+
+
+def _evaluate_spec(spec_path: str) -> dict:
+    """Load a role spec and walk it. Unlike load_and_evaluate(), this never
+    sys.exit()s on missing context -- in the hook path every failure must fail
+    open (exit 0) rather than exit 1."""
+    with open(spec_path) as f:
+        doc = yaml.safe_load(f)
+    states = doc.get("states") if isinstance(doc, dict) else None
+    if not states:
+        raise ValueError(f"spec {spec_path} has no states")
+    return oracle_engine.evaluate(states, os.environ.copy(), cwd=os.getcwd())
+
+
+def _hook_attempt_counter(spec_path: str):
+    """A per-repo runaway-loop counter kept in the temp dir -- NEVER in the repo.
+    The hook is read-only w.r.t. the working tree: writing a sidecar into cwd
+    would itself dirty the tree an ada checklist is watching, so the count lives
+    in the temp dir keyed by the spec's directory."""
+    key = hashlib.sha1(os.path.dirname(os.path.abspath(spec_path)).encode()).hexdigest()[:16]
+    path = os.path.join(tempfile.gettempdir(), f"oracle-attempts-{key}.json")
+
+    def _count(state_id: str) -> int:
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            data = {}
+        data[state_id] = int(data.get(state_id, 0)) + 1  # every other state's count is kept
+        try:
+            with open(path, "w") as f:
+                json.dump(data, f)
+        except Exception:
+            pass  # a counter we can't persist just under-counts; never fatal
+        return data[state_id]
+
+    return _count
 
 
 def next_output(result: dict, text_only: bool) -> tuple[str, int]:
