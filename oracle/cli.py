@@ -172,14 +172,24 @@ def _hook_attempt_counter(spec_path: str):
     The hook is read-only w.r.t. the working tree: writing a sidecar into cwd
     would itself dirty the tree an ada checklist is watching, so the count lives
     in the temp dir keyed by the spec's directory."""
-    key = hashlib.sha1(os.path.dirname(os.path.abspath(spec_path)).encode()).hexdigest()[:16]
+    # Key on the spec FILE path, not its dir: ada.yml and lead.yml share a dir,
+    # and keying on the dir would merge their runaway counts for colliding
+    # state-ids across the two role checklists.
+    key = hashlib.sha1(os.path.abspath(spec_path).encode()).hexdigest()[:16]
     path = os.path.join(tempfile.gettempdir(), f"oracle-attempts-{key}.json")
 
     def _count(state_id: str) -> int:
         try:
             with open(path) as f:
                 data = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
+            if not isinstance(data, dict):
+                data = {}  # valid JSON but wrong shape -> reset
+        except Exception:
+            # Missing, corrupt (bad UTF-8/JSON), or unreadable. Reset to {} and
+            # let the write below SELF-REPAIR the file -- a narrow except here
+            # (FileNotFoundError/JSONDecodeError only) would let a corrupt file
+            # escape unrepaired and leave the oracle permanently inert for this
+            # repo (every subsequent stop fails open) until a human deletes it.
             data = {}
         data[state_id] = int(data.get(state_id, 0)) + 1  # every other state's count is kept
         try:
