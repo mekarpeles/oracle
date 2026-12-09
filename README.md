@@ -8,6 +8,11 @@ A small, domain-agnostic state-machine engine for driving agentic work one
 step at a time, instead of handing an agent an entire pipeline's worth of
 instructions up front.
 
+It's a tool for agents to organize themselves: an agent encodes its own
+process as a state machine and consults it whenever it would otherwise stop,
+so there is always a derived-from-the-real-world answer to "what's next?"
+rather than the agent having to judge for itself whether it's done.
+
 ## Quickstart
 
 Everything below actually ran -- this is real output, not a mockup.
