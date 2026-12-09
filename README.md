@@ -244,12 +244,45 @@ concrete implementation of that pattern for Claude Code -- the pattern
 itself (persist state as facts, consult it at the idle boundary, never let
 the agent be the sole judge of its own progress) is the reusable part.
 
-An oracle is necessary for ordered, repeatable process, but not by itself
-sufficient to force it. It answers *what* should happen and *where you are*;
+An oracle is ~~necessary~~ useful for ordered, repeatable process, but not by
+itself sufficient to force it. It answers *what* should happen and *where you are*;
 making the agent act on that answer is a separate, deterministic job for the
 Stop hook -- or a script, schedule, or webhook. Oracle doesn't move the
 agent's feet; it makes sure that when the agent moves, it knows which step is
 next and can tell when it has actually taken it.
+
+## A real example: nested oracles in a security pipeline
+
+Open Library's agent factory uses Oracle in layers. A security lead agent owns
+the process; each individual advisory is worked by its own agent, and *each
+has its own oracle*.
+
+A code review raises a possible vulnerability. If it warrants one, a private
+security advisory is opened, which automatically triggers a fix pipeline. The
+agent that owns that advisory follows an oracle whose every state is a
+verifiable artifact, not a judgment call:
+
+1. **Triage** -- is this a real, reachable vulnerability of consequence? If
+   not, get a second opinion from the lead and dismiss it *with a database
+   record*, so the same claim can't reopen as a duplicate later.
+2. **Proof** -- an actual reproduction demonstrated in Docker, not merely a
+   passing test suite.
+3. **Fix** -- a private draft PR, tested end-to-end to close the repro.
+4. **Review** -- passed an independent subagent's adversarial review; if that
+   forced changes, the oracle sends it back to *Fix*.
+5. **Handoff** -- rebased, conflict-checked, taken out of draft, and the lead
+   notified it's ready.
+
+Only once every one of those checks passes is the PR surfaced to a human. The
+lead runs its *own* oracle on top -- spinning up the per-advisory agents,
+polling their status, relaying the next required action to the human,
+requesting changes, and cleaning up.
+
+Two things this shows that a flat checklist can't. The states are checked
+against reality every time: *Proof* isn't done because the agent says so, it's
+done because a repro exists. And the machines *nest* -- a lead oracle
+coordinating a fleet of per-unit oracles, each the single source of truth for
+"where is this one, and what's next."
 
 ## Develop
 
