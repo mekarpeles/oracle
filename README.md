@@ -1,5 +1,9 @@
 # oracle
 
+<p align="center">
+  <img src="docs/oracle.webp" alt="Oracle" width="400" height="400">
+</p>
+
 A small, domain-agnostic state-machine engine for driving agentic work one
 step at a time, instead of handing an agent an entire pipeline's worth of
 instructions up front.
