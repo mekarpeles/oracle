@@ -8,10 +8,19 @@ A small, domain-agnostic state-machine engine for driving agentic work one
 step at a time, instead of handing an agent an entire pipeline's worth of
 instructions up front.
 
-It's a tool for agents to organize themselves: an agent encodes its own
-process as a state machine and consults it whenever it would otherwise stop,
-so there is always a derived-from-the-real-world answer to "what's next?"
-rather than the agent having to judge for itself whether it's done.
+It's a tool for agents to **develop** workflows, not just follow them -- to
+encode and maintain a state machine *as they work it out*, instead of vibing
+it. An agent writes its own process down as states as it goes, and refines
+that machine when the first draft turns out wrong: adding, reordering, or
+fixing states. The workflow isn't handed down once up front; it's developed
+alongside the work it drives, and consulted whenever the agent would
+otherwise stop.
+
+That it *can't* be vibed is the point. Every state is a `check` that has to
+pass against the real world -- `git`, an API, a file on disk -- so a step
+counts as done only when something outside the agent says so: the check is
+*run*, never taken on the agent's word. The machine becomes a record of what
+is actually true, not a story the agent tells itself about its progress.
 
 ## Quickstart
 
