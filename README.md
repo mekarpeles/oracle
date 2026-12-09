@@ -4,6 +4,8 @@
   <img src="docs/oracle.webp" alt="Oracle" width="400" height="400">
 </p>
 
+*The Oracle helps agents convert hard-earned lessons into repeatable process.*
+
 A small, domain-agnostic state-machine engine for driving agentic work one
 step at a time, instead of handing an agent an entire pipeline's worth of
 instructions up front.
@@ -198,6 +200,33 @@ count in `.oracle-attempts.json`. If a single state blocks 30 times in a row,
 it stops forcing continuation and hands back to a human -- a runaway loop is
 capped, never infinite. Add `.oracle-attempts.json` to your `.gitignore`.
 
+## Why not just a big markdown file?
+
+Most agent "process" lives in a long markdown file, and two things go wrong
+with that:
+
+- **There's too much to know what matters, when.** The whole file is present
+  at once, but nothing tells the agent *which* few lines apply at this exact
+  point in the work.
+- **It's read once, then forgotten.** The agent reads it up front, works for a
+  while, hits a context compaction -- and now has no signal, no trigger, no
+  reason to ever re-read it. The rule it needs is still in the file and no
+  longer in its head.
+
+An oracle is the missing trigger. At the idle boundary it re-reads the world
+and hands back *only* the slice that applies right now -- the next step, and
+nothing else. Think of it as a compass: it doesn't march the agent anywhere,
+it tells it where it is in the process so it can course-correct, and because
+the position is derived from facts, "where am I" is an answer rather than a
+guess.
+
+It's deliberately a middleground, not a rigid flow. The agent writes the
+process down in natural language as it discovers it -- including adding a new
+state the first time something unexpected happens (the unplanned stop-light on
+a drive it had otherwise mapped). Each step that proves flaky can later be
+hardened into code; the steps that already work are left alone. That is how a
+hard-earned lesson becomes a step every future run takes automatically.
+
 ## What this is a pattern for
 
 "Oracle" names a design pattern for a specific class of agent, not just this
@@ -214,6 +243,13 @@ external, derived-from-the-real-world source of truth. This package is one
 concrete implementation of that pattern for Claude Code -- the pattern
 itself (persist state as facts, consult it at the idle boundary, never let
 the agent be the sole judge of its own progress) is the reusable part.
+
+An oracle is necessary for ordered, repeatable process, but not by itself
+sufficient to force it. It answers *what* should happen and *where you are*;
+making the agent act on that answer is a separate, deterministic job for the
+Stop hook -- or a script, schedule, or webhook. Oracle doesn't move the
+agent's feet; it makes sure that when the agent moves, it knows which step is
+next and can tell when it has actually taken it.
 
 ## Develop
 
