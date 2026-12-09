@@ -105,11 +105,46 @@ Each state has:
 - `applies_when` (optional) -- skip this state entirely if false.
 - `pending_when` (optional) -- if true, produce `wait` instead of
   `advance`; for "waiting on a human," not "stuck."
+- `include_output` (optional) -- append the `check`/`run` stdout and stderr
+  to the prompt, so the agent sees *why* a check failed, not just that it did.
+
+The file also has a top-level `context:` -- the environment variables every
+command may assume exist. `oracle` refuses to run if any is missing: an agent
+should fail loudly on a misconfigured launch, not derive a position from half
+its inputs. Each command gets a 120s ceiling, and a command that *times out*
+is an `error`, never a failed check -- a world it couldn't read is categorically
+different from one it read and found unsatisfied, and guessing between them is
+the exact failure this engine exists to prevent.
 
 `oracle` itself never knows what any of this actually checks -- that's the
 whole point. `demo/oracle.yml` (above) has zero relationship to any real
 project; it's this package's own proof that the engine and the translation
 approach generalize, not a template to copy.
+
+## Writing a good oracle.yml
+
+The engine is trivial; all the leverage is in the states you write. The
+discipline, and the reason a machine like this can't be vibed:
+
+- **Every `check` is a fact, not a feeling.** Prefer something the agent
+  cannot fabricate -- `pytest` exit 0, a file on disk, `gh pr view` reporting a
+  merged state -- over anything that amounts to the agent asserting its own
+  progress. If a `check` can pass while the real work is undone, it is the
+  wrong check.
+- **Order is the plan.** States are walked top to bottom and the first
+  unsatisfied one wins, so their order *is* the workflow: setup before the
+  work, the work before review, review before publish.
+- **Separate mechanical from judgment.** A step that just needs *doing*
+  deterministically is a `run:` with no `prompt:` -- the agent never sees it.
+  A step that needs the agent to *think* earns a `prompt:`. Spend agent turns
+  only where judgment is actually required.
+- **Make "waiting on a human" a real state, not a dead end.** Use
+  `pending_when` so the machine parks quietly instead of nagging, and keep that
+  state's `prompt:` actionable for whoever *can* unblock it.
+- **Grow it as you learn.** The first draft of a workflow is usually wrong in
+  places you only find by running it. Adding, reordering, and fixing states as
+  the work teaches you the real steps *is* the point -- that maintenance is the
+  job, not a sign the first draft failed.
 
 ## Install
 
@@ -157,6 +192,11 @@ YOUR_PROJECT_DIR=/path/to/your/project ISSUE=42 \
 
 Exit code 2 with the prompt on stderr forces Claude Code to continue
 instead of stopping -- verified against a real session, not assumed.
+
+The one thing `oracle` persists between calls is a small per-state attempt
+count in `.oracle-attempts.json`. If a single state blocks 30 times in a row,
+it stops forcing continuation and hands back to a human -- a runaway loop is
+capped, never infinite. Add `.oracle-attempts.json` to your `.gitignore`.
 
 ## What this is a pattern for
 
